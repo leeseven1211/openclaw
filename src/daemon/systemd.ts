@@ -74,6 +74,10 @@ type SystemdScopeDetection = {
   systemEnabled: boolean;
   userActive: boolean;
   systemActive: boolean;
+  userEnabledResult: SystemctlResult;
+  systemEnabledResult: SystemctlResult;
+  userActiveResult: SystemctlResult;
+  systemActiveResult: SystemctlResult;
 };
 
 // Unit file parsing/rendering: see systemd-unit.ts
@@ -290,10 +294,14 @@ function isSystemctlMissing(detail: string): boolean {
 function isSystemdUserScopeUnavailable(detail: string): boolean {
   const normalized = detail.toLowerCase();
   return (
+    isSystemctlMissing(normalized) ||
     normalized.includes("failed to connect to bus") ||
     normalized.includes("failed to connect to user scope bus") ||
     normalized.includes("dbus_session_bus_address") ||
-    normalized.includes("xdg_runtime_dir")
+    normalized.includes("xdg_runtime_dir") ||
+    normalized.includes("not been booted") ||
+    normalized.includes("not supported") ||
+    normalized.includes("no medium found")
   );
 }
 
@@ -303,7 +311,15 @@ function isSystemctlBusUnavailable(detail: string): boolean {
 
 function isSystemdUnitNotEnabled(detail: string): boolean {
   const normalized = detail.toLowerCase();
-  return normalized.includes("disabled") || normalized.includes("static") || normalized.includes("indirect");
+  return (
+    normalized.includes("disabled") ||
+    normalized.includes("static") ||
+    normalized.includes("indirect") ||
+    normalized.includes("masked") ||
+    normalized.includes("not-found") ||
+    normalized.includes("could not be found") ||
+    normalized.includes("failed to get unit file state")
+  );
 }
 
 function isGenericSystemctlIsEnabledFailure(detail: string): boolean {
@@ -367,10 +383,7 @@ function shouldFallbackToMachineUserScope(detail: string): boolean {
   );
 }
 
-async function execSystemctlUser(
-  env: GatewayServiceEnv,
-  args: string[],
-): Promise<SystemctlResult> {
+async function execSystemctlUser(env: GatewayServiceEnv, args: string[]): Promise<SystemctlResult> {
   const machineUser = resolveSystemctlMachineScopeUser(env);
   const sudoUser = env.SUDO_USER?.trim();
 
@@ -447,7 +460,18 @@ async function probeSystemdScopeDetection(
     detail = "system (active)";
   }
 
-  return { preferredScope, detail, userEnabled, systemEnabled, userActive, systemActive };
+  return {
+    preferredScope,
+    detail,
+    userEnabled,
+    systemEnabled,
+    userActive,
+    systemActive,
+    userEnabledResult: userEnabledRes,
+    systemEnabledResult: systemEnabledRes,
+    userActiveResult: userActiveRes,
+    systemActiveResult: systemActiveRes,
+  };
 }
 
 function scopeOrder(preferred: SystemdServiceScope | null): SystemdServiceScope[] {
@@ -468,11 +492,15 @@ async function trySystemctlAcrossScopes(
 ): Promise<ScopedSystemctlResult[]> {
   const out: ScopedSystemctlResult[] = [];
   for (const scope of scopeOrder(preferred)) {
-    out.push({
+    const entry = {
       scope,
       args,
       result: await execSystemctlForScope(env, scope, [...args, unitName]),
-    });
+    };
+    out.push(entry);
+    if (entry.result.code === 0) {
+      break;
+    }
   }
   return out;
 }
@@ -584,7 +612,10 @@ export async function installSystemdService({
   return { unitPath };
 }
 
-export async function uninstallSystemdService({ env, stdout }: GatewayServiceManageArgs): Promise<void> {
+export async function uninstallSystemdService({
+  env,
+  stdout,
+}: GatewayServiceManageArgs): Promise<void> {
   await assertSystemdAvailable(env);
   const serviceName = resolveGatewaySystemdServiceName(env.OPENCLAW_PROFILE);
   const unitName = `${serviceName}.service`;
@@ -610,11 +641,19 @@ async function runSystemdServiceAction(params: {
   const serviceName = resolveSystemdServiceName(env);
   const unitName = `${serviceName}.service`;
   const detection = await probeSystemdScopeDetection(env, unitName);
-  const tried = await trySystemctlAcrossScopes(env, unitName, [params.action], detection.preferredScope);
+  const tried = await trySystemctlAcrossScopes(
+    env,
+    unitName,
+    [params.action],
+    detection.preferredScope,
+  );
   const success = tried.find((entry) => entry.result.code === 0);
   if (!success) {
     const detail = tried
-      .map((entry) => `${formatScopeLabel(entry.scope)}: ${readSystemctlDetail(entry.result) || `exit ${entry.result.code}`}`)
+      .map(
+        (entry) =>
+          `${formatScopeLabel(entry.scope)}: ${readSystemctlDetail(entry.result) || `exit ${entry.result.code}`}`,
+      )
       .join("; ");
     throw new Error(`systemctl ${params.action} failed: ${detail}`.trim());
   }
@@ -627,7 +666,10 @@ async function runSystemdServiceAction(params: {
   } as GatewayServiceRestartResult;
 }
 
-export async function stopSystemdService({ stdout, env }: GatewayServiceControlArgs): Promise<void> {
+export async function stopSystemdService({
+  stdout,
+  env,
+}: GatewayServiceControlArgs): Promise<void> {
   await runSystemdServiceAction({ stdout, env, action: "stop", label: "Stopped systemd service" });
 }
 
@@ -652,7 +694,12 @@ export async function isSystemdServiceEnabled(args: GatewayServiceEnvArgs): Prom
       const serviceName = resolveSystemdServiceName(env);
       const unitName = `${serviceName}.service`;
       const detection = await probeSystemdScopeDetection(env, unitName);
-      return detection.systemEnabled || detection.systemActive;
+      return (
+        detection.userEnabled ||
+        detection.userActive ||
+        detection.systemEnabled ||
+        detection.systemActive
+      );
     }
     throw error;
   }
@@ -660,19 +707,29 @@ export async function isSystemdServiceEnabled(args: GatewayServiceEnvArgs): Prom
   const serviceName = resolveSystemdServiceName(env);
   const unitName = `${serviceName}.service`;
   const detection = await probeSystemdScopeDetection(env, unitName);
-  if (detection.userEnabled || detection.userActive || detection.systemEnabled || detection.systemActive) {
+  if (
+    detection.userEnabled ||
+    detection.userActive ||
+    detection.systemEnabled ||
+    detection.systemActive
+  ) {
     return true;
   }
 
-  const tried = await trySystemctlAcrossScopes(env, unitName, ["is-enabled"], detection.preferredScope);
+  const tried: ScopedSystemctlResult[] = [
+    { scope: "user", args: ["is-enabled"], result: detection.userEnabledResult },
+    { scope: "system", args: ["is-enabled"], result: detection.systemEnabledResult },
+  ];
   for (const entry of tried) {
-    if (entry.result.code === 0) {
-      return true;
-    }
     const detail = readSystemctlDetail(entry.result);
-    if (isSystemctlMissing(detail) || isSystemdUnitNotEnabled(detail)) {
+    if (
+      isSystemctlMissing(detail) ||
+      isSystemdUnitNotEnabled(detail) ||
+      isSystemctlBusUnavailable(detail)
+    ) {
       continue;
     }
+    throw new Error(`systemctl is-enabled unavailable: ${detail || "unknown error"}`.trim());
   }
   return false;
 }
@@ -699,7 +756,10 @@ export async function readSystemdServiceRuntime(
   );
   const success = tried.find((entry) => entry.result.code === 0);
   if (!success) {
-    const detail = tried.map((entry) => readSystemctlDetail(entry.result)).filter(Boolean).join("; ");
+    const detail = tried
+      .map((entry) => readSystemctlDetail(entry.result))
+      .filter(Boolean)
+      .join("; ");
     const missing = detail.toLowerCase().includes("not found");
     return {
       status: missing ? "stopped" : "unknown",
@@ -736,7 +796,10 @@ async function isSystemctlAvailable(env: GatewayServiceEnv): Promise<boolean> {
   if (userRes.code === 0 || systemRes.code === 0) {
     return true;
   }
-  return !(isSystemctlMissing(readSystemctlDetail(userRes)) && isSystemctlMissing(readSystemctlDetail(systemRes)));
+  return !(
+    isSystemctlMissing(readSystemctlDetail(userRes)) &&
+    isSystemctlMissing(readSystemctlDetail(systemRes))
+  );
 }
 
 export async function findLegacySystemdUnits(env: GatewayServiceEnv): Promise<LegacySystemdUnit[]> {

@@ -20,7 +20,6 @@ export type GatewayServiceControlArgs = {
 };
 
 export type GatewayServiceRestartResult =
-  | { outcome: "completed" }
   | { outcome: "completed"; scope?: "user" | "system"; detail?: string; tried?: string[] }
   | { outcome: "scheduled" };
 

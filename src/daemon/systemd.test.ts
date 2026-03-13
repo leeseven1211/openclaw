@@ -122,6 +122,51 @@ describe("isSystemdServiceEnabled", () => {
     vi.spyOn(fs, "access").mockResolvedValue(undefined);
   };
 
+  const mockScopeProbe = (options?: {
+    userEnabled?: { ok?: boolean; stdout?: string; stderr?: string; code?: number | string };
+    systemEnabled?: { ok?: boolean; stdout?: string; stderr?: string; code?: number | string };
+    userActive?: { ok?: boolean; stdout?: string; stderr?: string; code?: number | string };
+    systemActive?: { ok?: boolean; stdout?: string; stderr?: string; code?: number | string };
+  }) => {
+    const makeResponder = (
+      expectedArgs: string[],
+      result: { ok?: boolean; stdout?: string; stderr?: string; code?: number | string } = {},
+    ) => {
+      return (
+        _cmd: string,
+        args: string[],
+        _opts: unknown,
+        cb: (err: Error | null, stdout: string, stderr: string) => void,
+      ) => {
+        expect(args).toEqual(expectedArgs);
+        if (result.ok) {
+          cb(null, result.stdout ?? "enabled", result.stderr ?? "");
+          return;
+        }
+        const message = result.stderr || result.stdout || "failed";
+        cb(
+          createExecFileError(message, { stderr: result.stderr, code: result.code }),
+          result.stdout ?? "",
+          result.stderr ?? "",
+        );
+      };
+    };
+
+    execFileMock
+      .mockImplementationOnce(
+        makeResponder(["--user", "is-enabled", "openclaw-gateway.service"], options?.userEnabled),
+      )
+      .mockImplementationOnce(
+        makeResponder(["is-enabled", "openclaw-gateway.service"], options?.systemEnabled),
+      )
+      .mockImplementationOnce(
+        makeResponder(["--user", "is-active", "openclaw-gateway.service"], options?.userActive),
+      )
+      .mockImplementationOnce(
+        makeResponder(["is-active", "openclaw-gateway.service"], options?.systemActive),
+      );
+  };
+
   beforeEach(() => {
     vi.restoreAllMocks();
     execFileMock.mockReset();
@@ -139,24 +184,32 @@ describe("isSystemdServiceEnabled", () => {
     expect(result).toBe(false);
   });
 
-  it("returns false without calling systemctl when the managed unit file is missing", async () => {
+  it("checks both scopes when the managed unit file is missing", async () => {
     const { isSystemdServiceEnabled } = await import("./systemd.js");
     const err = new Error("missing unit") as NodeJS.ErrnoException;
     err.code = "ENOENT";
     vi.spyOn(fs, "access").mockRejectedValueOnce(err);
+    mockScopeProbe({
+      userEnabled: { stderr: "disabled" },
+      systemEnabled: { stderr: "not-found", stdout: "not-found\n", code: 4 },
+      userActive: { stderr: "inactive" },
+      systemActive: { stderr: "inactive" },
+    });
 
     const result = await isSystemdServiceEnabled({ env: { HOME: "/tmp/openclaw-test-home" } });
 
     expect(result).toBe(false);
-    expect(execFileMock).not.toHaveBeenCalled();
+    expect(execFileMock).toHaveBeenCalledTimes(4);
   });
 
   it("calls systemctl is-enabled when systemctl is present", async () => {
     const { isSystemdServiceEnabled } = await import("./systemd.js");
     mockManagedUnitPresent();
-    execFileMock.mockImplementationOnce((_cmd, args, _opts, cb) => {
-      expect(args).toEqual(["--user", "is-enabled", "openclaw-gateway.service"]);
-      cb(null, "enabled", "");
+    mockScopeProbe({
+      userEnabled: { ok: true },
+      systemEnabled: { stderr: "disabled" },
+      userActive: { stderr: "inactive" },
+      systemActive: { stderr: "inactive" },
     });
     const result = await isSystemdServiceEnabled({ env: { HOME: "/tmp/openclaw-test-home" } });
     expect(result).toBe(true);
@@ -165,10 +218,11 @@ describe("isSystemdServiceEnabled", () => {
   it("returns false when systemctl reports disabled", async () => {
     const { isSystemdServiceEnabled } = await import("./systemd.js");
     mockManagedUnitPresent();
-    execFileMock.mockImplementationOnce((_cmd, _args, _opts, cb) => {
-      const err = new Error("disabled") as Error & { code?: number };
-      err.code = 1;
-      cb(err, "disabled", "");
+    mockScopeProbe({
+      userEnabled: { stderr: "disabled" },
+      systemEnabled: { stderr: "disabled" },
+      userActive: { stderr: "inactive" },
+      systemActive: { stderr: "inactive" },
     });
     const result = await isSystemdServiceEnabled({ env: { HOME: "/tmp/openclaw-test-home" } });
     expect(result).toBe(false);
@@ -177,13 +231,13 @@ describe("isSystemdServiceEnabled", () => {
   it("returns false for the WSL2 Ubuntu 24.04 wrapper-only is-enabled failure", async () => {
     const { isSystemdServiceEnabled } = await import("./systemd.js");
     mockManagedUnitPresent();
-    execFileMock.mockImplementationOnce((_cmd, args, _opts, cb) => {
-      expect(args).toEqual(["--user", "is-enabled", "openclaw-gateway.service"]);
-      const err = new Error(
-        "Command failed: systemctl --user is-enabled openclaw-gateway.service",
-      ) as Error & { code?: number };
-      err.code = 1;
-      cb(err, "", "");
+    mockScopeProbe({
+      userEnabled: {
+        stderr: "Command failed: systemctl --user is-enabled openclaw-gateway.service",
+      },
+      systemEnabled: { stderr: "disabled" },
+      userActive: { stderr: "inactive" },
+      systemActive: { stderr: "inactive" },
     });
 
     await expect(
@@ -193,48 +247,43 @@ describe("isSystemdServiceEnabled", () => {
     );
   });
 
-  it("returns false when is-enabled cannot connect to the user bus without machine fallback", async () => {
+  it("returns false when both user and system scope checks report bus unavailability", async () => {
     const { isSystemdServiceEnabled } = await import("./systemd.js");
     mockManagedUnitPresent();
     vi.spyOn(os, "userInfo").mockImplementationOnce(() => {
       throw new Error("no user info");
     });
-    execFileMock.mockImplementationOnce((_cmd, args, _opts, cb) => {
-      expect(args).toEqual(["--user", "is-enabled", "openclaw-gateway.service"]);
-      cb(
-        createExecFileError("Failed to connect to bus", { stderr: "Failed to connect to bus" }),
-        "",
-        "",
-      );
+    mockScopeProbe({
+      userEnabled: { stderr: "Failed to connect to bus" },
+      systemEnabled: { stderr: "Failed to connect to bus" },
+      userActive: { stderr: "inactive" },
+      systemActive: { stderr: "inactive" },
     });
 
     await expect(
       isSystemdServiceEnabled({
         env: { HOME: "/tmp/openclaw-test-home", USER: "", LOGNAME: "" },
       }),
-    ).rejects.toThrow("systemctl is-enabled unavailable: Failed to connect to bus");
+    ).resolves.toBe(false);
   });
 
   it("returns false when both direct and machine-scope is-enabled checks report bus unavailability", async () => {
     const { isSystemdServiceEnabled } = await import("./systemd.js");
     mockManagedUnitPresent();
-    execFileMock
-      .mockImplementationOnce((_cmd, args, _opts, cb) => {
-        expect(args).toEqual(["--user", "is-enabled", "openclaw-gateway.service"]);
+    execFileMock.mockImplementation((_cmd, args, _opts, cb) => {
+      const joined = JSON.stringify(args);
+      if (joined === JSON.stringify(["--user", "is-enabled", "openclaw-gateway.service"])) {
         cb(
           createExecFileError("Failed to connect to bus", { stderr: "Failed to connect to bus" }),
           "",
           "",
         );
-      })
-      .mockImplementationOnce((_cmd, args, _opts, cb) => {
-        expect(args).toEqual([
-          "--machine",
-          "debian@",
-          "--user",
-          "is-enabled",
-          "openclaw-gateway.service",
-        ]);
+        return;
+      }
+      if (
+        joined ===
+        JSON.stringify(["--machine", "debian@", "--user", "is-enabled", "openclaw-gateway.service"])
+      ) {
         cb(
           createExecFileError("Failed to connect to user scope bus via local transport", {
             stderr:
@@ -243,25 +292,56 @@ describe("isSystemdServiceEnabled", () => {
           "",
           "",
         );
-      });
+        return;
+      }
+      if (joined === JSON.stringify(["is-enabled", "openclaw-gateway.service"])) {
+        cb(createExecFileError("disabled", { stderr: "disabled" }), "", "");
+        return;
+      }
+      if (joined === JSON.stringify(["--user", "is-active", "openclaw-gateway.service"])) {
+        cb(
+          createExecFileError("Failed to connect to bus", { stderr: "Failed to connect to bus" }),
+          "",
+          "",
+        );
+        return;
+      }
+      if (
+        joined ===
+        JSON.stringify(["--machine", "debian@", "--user", "is-active", "openclaw-gateway.service"])
+      ) {
+        cb(
+          createExecFileError("Failed to connect to user scope bus via local transport", {
+            stderr:
+              "Failed to connect to user scope bus via local transport: $DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined",
+          }),
+          "",
+          "",
+        );
+        return;
+      }
+      if (joined === JSON.stringify(["is-active", "openclaw-gateway.service"])) {
+        cb(createExecFileError("inactive", { stderr: "inactive" }), "", "");
+        return;
+      }
+      throw new Error(`unexpected args: ${joined}`);
+    });
 
     await expect(
       isSystemdServiceEnabled({
         env: { HOME: "/tmp/openclaw-test-home", USER: "debian" },
       }),
-    ).rejects.toThrow("systemctl is-enabled unavailable: Failed to connect to user scope bus");
+    ).resolves.toBe(false);
   });
 
   it("throws when generic wrapper errors report infrastructure failures", async () => {
     const { isSystemdServiceEnabled } = await import("./systemd.js");
     mockManagedUnitPresent();
-    execFileMock.mockImplementationOnce((_cmd, args, _opts, cb) => {
-      expect(args).toEqual(["--user", "is-enabled", "openclaw-gateway.service"]);
-      const err = new Error(
-        "Command failed: systemctl --user is-enabled openclaw-gateway.service",
-      ) as Error & { code?: number };
-      err.code = 1;
-      cb(err, "", "read-only file system");
+    mockScopeProbe({
+      userEnabled: { stderr: "read-only file system" },
+      systemEnabled: { stderr: "disabled" },
+      userActive: { stderr: "inactive" },
+      systemActive: { stderr: "inactive" },
     });
 
     await expect(
@@ -272,21 +352,38 @@ describe("isSystemdServiceEnabled", () => {
   it("throws when systemctl is-enabled fails for non-state errors", async () => {
     const { isSystemdServiceEnabled } = await import("./systemd.js");
     mockManagedUnitPresent();
-    execFileMock
-      .mockImplementationOnce((_cmd, args, _opts, cb) => {
-        expect(args).toEqual(["--user", "is-enabled", "openclaw-gateway.service"]);
-        const err = new Error("Failed to connect to bus") as Error & { code?: number };
-        err.code = 1;
-        cb(err, "", "Failed to connect to bus");
-      })
-      .mockImplementationOnce((_cmd, args, _opts, cb) => {
-        expect(args[0]).toBe("--machine");
-        expect(String(args[1])).toMatch(/^[^@]+@$/);
-        expect(args.slice(2)).toEqual(["--user", "is-enabled", "openclaw-gateway.service"]);
-        const err = new Error("permission denied") as Error & { code?: number };
-        err.code = 1;
-        cb(err, "", "permission denied");
-      });
+    execFileMock.mockImplementation((_cmd, args, _opts, cb) => {
+      if (args[0] === "--machine" && args[2] === "--user" && args[3] === "is-enabled") {
+        cb(createExecFileError("permission denied", { stderr: "permission denied" }), "", "");
+        return;
+      }
+      const joined = JSON.stringify(args);
+      if (joined === JSON.stringify(["--user", "is-enabled", "openclaw-gateway.service"])) {
+        cb(
+          createExecFileError("Failed to connect to bus", { stderr: "Failed to connect to bus" }),
+          "",
+          "",
+        );
+        return;
+      }
+      if (joined === JSON.stringify(["is-enabled", "openclaw-gateway.service"])) {
+        cb(createExecFileError("permission denied", { stderr: "permission denied" }), "", "");
+        return;
+      }
+      if (joined === JSON.stringify(["--user", "is-active", "openclaw-gateway.service"])) {
+        cb(createExecFileError("inactive", { stderr: "inactive" }), "", "");
+        return;
+      }
+      if (args[0] === "--machine" && args[2] === "--user" && args[3] === "is-active") {
+        cb(createExecFileError("inactive", { stderr: "inactive" }), "", "");
+        return;
+      }
+      if (joined === JSON.stringify(["is-active", "openclaw-gateway.service"])) {
+        cb(createExecFileError("inactive", { stderr: "inactive" }), "", "");
+        return;
+      }
+      throw new Error(`unexpected args: ${joined}`);
+    });
     await expect(
       isSystemdServiceEnabled({ env: { HOME: "/tmp/openclaw-test-home" } }),
     ).rejects.toThrow("systemctl is-enabled unavailable: permission denied");
@@ -295,14 +392,11 @@ describe("isSystemdServiceEnabled", () => {
   it("returns false when systemctl is-enabled exits with code 4 (not-found)", async () => {
     const { isSystemdServiceEnabled } = await import("./systemd.js");
     mockManagedUnitPresent();
-    execFileMock.mockImplementationOnce((_cmd, _args, _opts, cb) => {
-      // On Ubuntu 24.04, `systemctl --user is-enabled <unit>` exits with
-      // code 4 and prints "not-found" to stdout when the unit doesn't exist.
-      const err = new Error(
-        "Command failed: systemctl --user is-enabled openclaw-gateway.service",
-      ) as Error & { code?: number };
-      err.code = 4;
-      cb(err, "not-found\n", "");
+    mockScopeProbe({
+      userEnabled: { stdout: "not-found\n", code: 4 },
+      systemEnabled: { stdout: "not-found\n", code: 4 },
+      userActive: { stderr: "inactive" },
+      systemActive: { stderr: "inactive" },
     });
     const result = await isSystemdServiceEnabled({ env: { HOME: "/tmp/openclaw-test-home" } });
     expect(result).toBe(false);
@@ -659,7 +753,9 @@ describe("systemd system-scope detection", () => {
         cb(null, "active", "");
       });
 
-    await expect(isSystemdServiceEnabled({ env: { HOME: "/tmp/openclaw-test-home" } })).resolves.toBe(true);
+    await expect(
+      isSystemdServiceEnabled({ env: { HOME: "/tmp/openclaw-test-home" } }),
+    ).resolves.toBe(true);
   });
 
   it("reads runtime from the detected system scope when the user scope is not active", async () => {
@@ -700,7 +796,9 @@ describe("systemd system-scope detection", () => {
         cb(null, ["ActiveState=active", "SubState=running", "MainPID=123"].join("\n"), "");
       });
 
-    await expect(readSystemdServiceRuntime({ HOME: "/tmp/openclaw-test-home" })).resolves.toMatchObject({
+    await expect(
+      readSystemdServiceRuntime({ HOME: "/tmp/openclaw-test-home" }),
+    ).resolves.toMatchObject({
       status: "running",
       pid: 123,
       detail: "system (enabled+active)",
@@ -719,7 +817,30 @@ describe("systemd service control", () => {
 
   it("stops the resolved user unit", async () => {
     execFileMock
-      .mockImplementationOnce((_cmd, _args, _opts, cb) => cb(null, "", ""))
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["--user", "status"]);
+        cb(null, "", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["status"]);
+        cb(createExecFileError("inactive", { stderr: "inactive" }), "", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["--user", "is-enabled", "openclaw-gateway.service"]);
+        cb(null, "enabled", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["is-enabled", "openclaw-gateway.service"]);
+        cb(createExecFileError("disabled", { stderr: "disabled" }), "", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["--user", "is-active", "openclaw-gateway.service"]);
+        cb(null, "active", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["is-active", "openclaw-gateway.service"]);
+        cb(createExecFileError("inactive", { stderr: "inactive" }), "", "");
+      })
       .mockImplementationOnce((_cmd, args, _opts, cb) => {
         expect(args).toEqual(["--user", "stop", "openclaw-gateway.service"]);
         cb(null, "", "");
@@ -735,13 +856,34 @@ describe("systemd service control", () => {
 
   it("allows stop when systemd status is degraded but available", async () => {
     execFileMock
-      .mockImplementationOnce((_cmd, _args, _opts, cb) =>
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["--user", "status"]);
         cb(
           createExecFileError("degraded", { stderr: "degraded\nsome-unit.service failed" }),
           "",
           "",
-        ),
-      )
+        );
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["status"]);
+        cb(null, "", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["--user", "is-enabled", "openclaw-gateway.service"]);
+        cb(null, "enabled", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["is-enabled", "openclaw-gateway.service"]);
+        cb(createExecFileError("disabled", { stderr: "disabled" }), "", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["--user", "is-active", "openclaw-gateway.service"]);
+        cb(null, "active", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["is-active", "openclaw-gateway.service"]);
+        cb(createExecFileError("inactive", { stderr: "inactive" }), "", "");
+      })
       .mockImplementationOnce((_cmd, args, _opts, cb) => {
         expect(args).toEqual(["--user", "stop", "openclaw-gateway.service"]);
         cb(null, "", "");
@@ -755,7 +897,30 @@ describe("systemd service control", () => {
 
   it("restarts a profile-specific user unit", async () => {
     execFileMock
-      .mockImplementationOnce((_cmd, _args, _opts, cb) => cb(null, "", ""))
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["--user", "status"]);
+        cb(null, "", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["status"]);
+        cb(createExecFileError("inactive", { stderr: "inactive" }), "", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["--user", "is-enabled", "openclaw-gateway-work.service"]);
+        cb(null, "enabled", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["is-enabled", "openclaw-gateway-work.service"]);
+        cb(createExecFileError("disabled", { stderr: "disabled" }), "", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["--user", "is-active", "openclaw-gateway-work.service"]);
+        cb(null, "active", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["is-active", "openclaw-gateway-work.service"]);
+        cb(createExecFileError("inactive", { stderr: "inactive" }), "", "");
+      })
       .mockImplementationOnce((_cmd, args, _opts, cb) => {
         expect(args).toEqual(["--user", "restart", "openclaw-gateway-work.service"]);
         cb(null, "", "");
@@ -765,8 +930,38 @@ describe("systemd service control", () => {
 
   it("surfaces stop failures with systemctl detail", async () => {
     execFileMock
-      .mockImplementationOnce((_cmd, _args, _opts, cb) => cb(null, "", ""))
-      .mockImplementationOnce((_cmd, _args, _opts, cb) => {
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["--user", "status"]);
+        cb(null, "", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["status"]);
+        cb(createExecFileError("inactive", { stderr: "inactive" }), "", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["--user", "is-enabled", "openclaw-gateway.service"]);
+        cb(null, "enabled", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["is-enabled", "openclaw-gateway.service"]);
+        cb(createExecFileError("disabled", { stderr: "disabled" }), "", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["--user", "is-active", "openclaw-gateway.service"]);
+        cb(null, "active", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["is-active", "openclaw-gateway.service"]);
+        cb(createExecFileError("inactive", { stderr: "inactive" }), "", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["--user", "stop", "openclaw-gateway.service"]);
+        const err = new Error("stop failed") as Error & { code?: number };
+        err.code = 1;
+        cb(err, "", "permission denied");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["stop", "openclaw-gateway.service"]);
         const err = new Error("stop failed") as Error & { code?: number };
         err.code = 1;
         cb(err, "", "permission denied");
@@ -777,20 +972,28 @@ describe("systemd service control", () => {
         stdout: { write: vi.fn() } as unknown as NodeJS.WritableStream,
         env: {},
       }),
-    ).rejects.toThrow("systemctl stop failed: permission denied");
+    ).rejects.toThrow("systemctl stop failed: user: permission denied; system: permission denied");
   });
 
   it("throws the user-bus error before stop when systemd is unavailable", async () => {
     vi.spyOn(os, "userInfo").mockImplementationOnce(() => {
       throw new Error("no user info");
     });
-    execFileMock.mockImplementationOnce((_cmd, _args, _opts, cb) => {
-      cb(
-        createExecFileError("Failed to connect to bus", { stderr: "Failed to connect to bus" }),
-        "",
-        "",
-      );
-    });
+    execFileMock
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["--user", "status"]);
+        cb(
+          createExecFileError("Failed to connect to bus", { stderr: "Failed to connect to bus" }),
+          "",
+          "",
+        );
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["status"]);
+        const err = new Error("spawn systemctl EACCES") as Error & { code?: string };
+        err.code = "EACCES";
+        cb(err, "", "");
+      });
 
     await expect(
       stopSystemdService({
@@ -807,6 +1010,38 @@ describe("systemd service control", () => {
         cb(null, "", "");
       })
       .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["status"]);
+        cb(createExecFileError("inactive", { stderr: "inactive" }), "", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual([
+          "--machine",
+          "debian@",
+          "--user",
+          "is-enabled",
+          "openclaw-gateway.service",
+        ]);
+        cb(null, "enabled", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["is-enabled", "openclaw-gateway.service"]);
+        cb(createExecFileError("disabled", { stderr: "disabled" }), "", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual([
+          "--machine",
+          "debian@",
+          "--user",
+          "is-active",
+          "openclaw-gateway.service",
+        ]);
+        cb(null, "active", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["is-active", "openclaw-gateway.service"]);
+        cb(createExecFileError("inactive", { stderr: "inactive" }), "", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
         assertMachineRestartArgs(args);
         cb(null, "", "");
       });
@@ -820,6 +1055,26 @@ describe("systemd service control", () => {
         cb(null, "", "");
       })
       .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["status"]);
+        cb(createExecFileError("inactive", { stderr: "inactive" }), "", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["--user", "is-enabled", "openclaw-gateway.service"]);
+        cb(null, "enabled", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["is-enabled", "openclaw-gateway.service"]);
+        cb(createExecFileError("disabled", { stderr: "disabled" }), "", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["--user", "is-active", "openclaw-gateway.service"]);
+        cb(null, "active", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
+        expect(args).toEqual(["is-active", "openclaw-gateway.service"]);
+        cb(createExecFileError("inactive", { stderr: "inactive" }), "", "");
+      })
+      .mockImplementationOnce((_cmd, args, _opts, cb) => {
         expect(args).toEqual(["--user", "restart", "openclaw-gateway.service"]);
         cb(null, "", "");
       });
@@ -827,30 +1082,76 @@ describe("systemd service control", () => {
   });
 
   it("falls back to machine user scope for restart when user bus env is missing", async () => {
-    execFileMock
-      .mockImplementationOnce((_cmd, args, _opts, cb) => {
-        expect(args).toEqual(["--user", "status"]);
+    execFileMock.mockImplementation((_cmd, args, _opts, cb) => {
+      const joined = JSON.stringify(args);
+      if (joined === JSON.stringify(["--user", "status"])) {
         const err = createExecFileError("Failed to connect to user scope bus", {
           stderr:
             "Failed to connect to user scope bus via local transport: $DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined",
         });
         cb(err, "", "");
-      })
-      .mockImplementationOnce((_cmd, args, _opts, cb) => {
-        expect(args).toEqual(["--machine", "debian@", "--user", "status"]);
+        return;
+      }
+      if (joined === JSON.stringify(["--machine", "debian@", "--user", "status"])) {
         cb(null, "", "");
-      })
-      .mockImplementationOnce((_cmd, args, _opts, cb) => {
-        expect(args).toEqual(["--user", "restart", "openclaw-gateway.service"]);
+        return;
+      }
+      if (joined === JSON.stringify(["status"])) {
+        cb(createExecFileError("inactive", { stderr: "inactive" }), "", "");
+        return;
+      }
+      if (joined === JSON.stringify(["--user", "is-enabled", "openclaw-gateway.service"])) {
         const err = createExecFileError("Failed to connect to user scope bus", {
           stderr: "Failed to connect to user scope bus",
         });
         cb(err, "", "");
-      })
-      .mockImplementationOnce((_cmd, args, _opts, cb) => {
-        assertMachineRestartArgs(args);
+        return;
+      }
+      if (
+        joined ===
+        JSON.stringify(["--machine", "debian@", "--user", "is-enabled", "openclaw-gateway.service"])
+      ) {
+        cb(null, "enabled", "");
+        return;
+      }
+      if (joined === JSON.stringify(["is-enabled", "openclaw-gateway.service"])) {
+        cb(createExecFileError("disabled", { stderr: "disabled" }), "", "");
+        return;
+      }
+      if (joined === JSON.stringify(["--user", "is-active", "openclaw-gateway.service"])) {
+        const err = createExecFileError("Failed to connect to user scope bus", {
+          stderr: "Failed to connect to user scope bus",
+        });
+        cb(err, "", "");
+        return;
+      }
+      if (
+        joined ===
+        JSON.stringify(["--machine", "debian@", "--user", "is-active", "openclaw-gateway.service"])
+      ) {
+        cb(null, "active", "");
+        return;
+      }
+      if (joined === JSON.stringify(["is-active", "openclaw-gateway.service"])) {
+        cb(createExecFileError("inactive", { stderr: "inactive" }), "", "");
+        return;
+      }
+      if (joined === JSON.stringify(["--user", "restart", "openclaw-gateway.service"])) {
+        const err = createExecFileError("Failed to connect to user scope bus", {
+          stderr: "Failed to connect to user scope bus",
+        });
+        cb(err, "", "");
+        return;
+      }
+      if (
+        joined ===
+        JSON.stringify(["--machine", "debian@", "--user", "restart", "openclaw-gateway.service"])
+      ) {
         cb(null, "", "");
-      });
+        return;
+      }
+      throw new Error(`unexpected args: ${joined}`);
+    });
     await assertRestartSuccess({ USER: "debian" });
   });
 });
